@@ -3,7 +3,16 @@ from __future__ import annotations
 import re
 import time
 
-from Py4GWCoreLib import GLOBAL_CACHE, BuildMgr, Effects, Player, Profession, Routines
+from Py4GWCoreLib import (
+    GLOBAL_CACHE,
+    BuildMgr,
+    Console,
+    ConsoleLog,
+    Effects,
+    Player,
+    Profession,
+    Routines,
+)
 from Py4GWCoreLib.BuildMgr import BuildCoroutine
 from Py4GWCoreLib.Builds.Any.HeroAI import HeroAI_Build
 from Py4GWCoreLib.HeroAI.types import Skilltarget, SkillType
@@ -29,6 +38,9 @@ PIOUS_RENEWAL_HOLD_MAX_MS = 2500
 # teardown skill or another enchantment is cast, teardown skills stay blocked
 # until the effect list visibly changes, or this long at most.
 PENDING_EFFECT_LOCK_MAX_MS = 1000
+
+# Minimum gap between repeats of the same console warning.
+WARN_INTERVAL_MS = 10000
 
 DEBUG_LOG = False
 
@@ -56,9 +68,10 @@ class DervPiousRenewalTeardown(BuildMgr):
     specific build for a given bar still wins over it.
 
     "Newest" is judged by each effect's application timestamp, falling back to
-    time_elapsed when timestamps are missing. Set DEBUG_LOG to True to log any
-    moment the two disagree, which tells you whether the client reports them
-    consistently.
+    time_elapsed when timestamps are missing. If the order cannot be trusted
+    (equal ages, or no timestamps) a rate-limited console warning says so. Set
+    DEBUG_LOG to True to also log any moment the two disagree, which tells you
+    whether the client reports them consistently.
 
     The gate also applies out of combat. Pious Renewal itself is only cast in or
     near combat.
@@ -81,6 +94,7 @@ class DervPiousRenewalTeardown(BuildMgr):
         self._hold_since_ms = 0.0
         self._gate_open = False
         self._order_disagreement: tuple[int, int] | None = None
+        self._last_warn_ms: dict[str, float] = {}
 
         # Skills that are not blocked this tick are still cast by HeroAI.
         self.SetFallback("HeroAI", HeroAI_Build(standalone_fallback=True))
@@ -131,12 +145,13 @@ class DervPiousRenewalTeardown(BuildMgr):
     # endregion
 
     # region effect state
-    def _dervish_enchantment_ages(self) -> dict[int, int]:
+    def _dervish_enchantment_ages(self) -> tuple[dict[int, int], bool]:
         """Active Dervish enchantments on the player mapped to their age (0 = newest).
 
         Age comes from each effect's application timestamp when every entry has
         one. Otherwise it falls back to time_elapsed. Effects already past their
         reported duration are ignored, so a stale list entry cannot look newest.
+        The second value is True when the timestamp ordering was used.
         """
         entries: list[tuple[int, int, int]] = []  # (skill_id, timestamp, time_elapsed)
         for effect in Effects.GetEffects(Player.GetAgentID()):
@@ -151,13 +166,13 @@ class DervPiousRenewalTeardown(BuildMgr):
 
         by_elapsed = {skill_id: time_elapsed for skill_id, _, time_elapsed in entries}
         if not entries or any(timestamp <= 0 for _, timestamp, _ in entries):
-            return by_elapsed
+            return by_elapsed, False
 
         newest_timestamp = max(timestamp for _, timestamp, _ in entries)
         by_timestamp = {skill_id: newest_timestamp - timestamp for skill_id, timestamp, _ in entries}
         if DEBUG_LOG:
             self._log_order_disagreement(by_timestamp, by_elapsed)
-        return by_timestamp
+        return by_timestamp, True
 
     def _log_order_disagreement(self, by_timestamp: dict[int, int], by_elapsed: dict[int, int]) -> None:
         """Debug aid: report when timestamp and time_elapsed disagree on the newest enchantment."""
@@ -173,6 +188,34 @@ class DervPiousRenewalTeardown(BuildMgr):
             self._order_disagreement = pair
             self._debug(
                 f"newest Dervish enchantment by timestamp={newest_ts} but by time_elapsed={newest_el}; using timestamp"
+            )
+
+    def _warn(self, key: str, message: str, now_ms: float) -> None:
+        """Console warning, repeated at most once per WARN_INTERVAL_MS for the same key."""
+        last = self._last_warn_ms.get(key)
+        if last is not None and now_ms - last < WARN_INTERVAL_MS:
+            return
+        self._last_warn_ms[key] = now_ms
+        ConsoleLog(self.build_name, message, Console.MessageType.Warning, log=True)
+
+    def _warn_if_order_unclear(self, ages: dict[int, int], by_timestamp: bool, now_ms: float) -> None:
+        """Tell the player when the enchantment order cannot be trusted and teardown skills stay blocked."""
+        feeder_age = ages.get(PIOUS_RENEWAL_ID)
+        if feeder_age is None or len(ages) < 2:
+            return
+        if any(age == feeder_age for skill_id, age in ages.items() if skill_id != PIOUS_RENEWAL_ID):
+            self._warn(
+                "tie",
+                "Cannot tell whether Pious Renewal is your newest Dervish enchantment "
+                "(equal ages); teardown skills are blocked until the order is clear.",
+                now_ms,
+            )
+        elif not by_timestamp:
+            self._warn(
+                "no_timestamp",
+                "Enchantment timestamps are unavailable; judging the newest Dervish enchantment "
+                "from elapsed time instead, which may be less reliable.",
+                now_ms,
             )
 
     @staticmethod
@@ -234,18 +277,11 @@ class DervPiousRenewalTeardown(BuildMgr):
         self._hold_since_ms = 0.0
         self._gate_open = False
         self._order_disagreement = None
+        self._last_warn_ms = {}
 
-    def _run_local_skill_logic(self) -> BuildCoroutine:
-        bar = [int(skill_id) for skill_id in self._get_current_skills()]
-        if PIOUS_RENEWAL_ID not in bar:
-            self.SetBlockedSkills([])
-            self._reset_state()
-            return False
-
-        now_ms = time.monotonic() * 1000.0
-        ages = self._dervish_enchantment_ages()
+    def _update_gate(self, bar: list[int], ages: dict[int, int], now_ms: float) -> None:
+        """Hide Pious Renewal and, unless it is the newest enchantment, every teardown skill from HeroAI."""
         locked = self._update_pending_effect_lock(bar, ages, now_ms)
-
         gate_open = PIOUS_RENEWAL_ID in ages and self._feeder_is_newest(ages) and not locked
         blocked = [PIOUS_RENEWAL_ID]
         if not gate_open:
@@ -256,6 +292,8 @@ class DervPiousRenewalTeardown(BuildMgr):
             self._debug(f"teardown gate {'OPEN' if gate_open else 'closed'} ages={ages} locked={locked}")
         self._gate_open = gate_open
 
+    def _cast_feeder(self, bar: list[int], ages: dict[int, int], now_ms: float) -> BuildCoroutine:
+        """Cast Pious Renewal in or near combat, after other self-maintained enchantments are up."""
         if not (self.IsInAggro() or self.IsCloseToAggro()):
             return False
         if PIOUS_RENEWAL_ID in ages:
@@ -263,5 +301,17 @@ class DervPiousRenewalTeardown(BuildMgr):
             return False
         if self._should_hold_feeder(bar, ages, now_ms):
             return False
-
         return (yield from self.CastSkillID(skill_id=PIOUS_RENEWAL_ID, log=False, aftercast_delay=250))
+
+    def _run_local_skill_logic(self) -> BuildCoroutine:
+        bar = [int(skill_id) for skill_id in self._get_current_skills()]
+        if PIOUS_RENEWAL_ID not in bar:
+            self.SetBlockedSkills([])
+            self._reset_state()
+            return False
+
+        now_ms = time.monotonic() * 1000.0
+        ages, by_timestamp = self._dervish_enchantment_ages()
+        self._warn_if_order_unclear(ages, by_timestamp, now_ms)
+        self._update_gate(bar, ages, now_ms)
+        return (yield from self._cast_feeder(bar, ages, now_ms))
