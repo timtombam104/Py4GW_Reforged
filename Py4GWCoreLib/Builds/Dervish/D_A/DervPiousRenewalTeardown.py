@@ -55,6 +55,11 @@ class DervPiousRenewalTeardown(BuildMgr):
     Matching: this build scores 1 (the lowest positive score), so any more
     specific build for a given bar still wins over it.
 
+    "Newest" is judged by each effect's application timestamp, falling back to
+    time_elapsed when timestamps are missing. Set DEBUG_LOG to True to log any
+    moment the two disagree, which tells you whether the client reports them
+    consistently.
+
     The gate also applies out of combat. Pious Renewal itself is only cast in or
     near combat.
     """
@@ -75,6 +80,7 @@ class DervPiousRenewalTeardown(BuildMgr):
         self._lock_signature: frozenset[int] = frozenset()
         self._hold_since_ms = 0.0
         self._gate_open = False
+        self._order_disagreement: tuple[int, int] | None = None
 
         # Skills that are not blocked this tick are still cast by HeroAI.
         self.SetFallback("HeroAI", HeroAI_Build(standalone_fallback=True))
@@ -126,13 +132,48 @@ class DervPiousRenewalTeardown(BuildMgr):
 
     # region effect state
     def _dervish_enchantment_ages(self) -> dict[int, int]:
-        """Active Dervish enchantments on the player mapped to time since applied."""
-        ages: dict[int, int] = {}
+        """Active Dervish enchantments on the player mapped to their age (0 = newest).
+
+        Age comes from each effect's application timestamp when every entry has
+        one. Otherwise it falls back to time_elapsed. Effects already past their
+        reported duration are ignored, so a stale list entry cannot look newest.
+        """
+        entries: list[tuple[int, int, int]] = []  # (skill_id, timestamp, time_elapsed)
         for effect in Effects.GetEffects(Player.GetAgentID()):
             skill_id = int(effect.skill_id)
-            if self._is_dervish_enchantment(skill_id):
-                ages[skill_id] = int(effect.time_elapsed)
-        return ages
+            if not self._is_dervish_enchantment(skill_id):
+                continue
+            time_elapsed = int(effect.time_elapsed)
+            duration_ms = int(float(effect.duration) * 1000.0)
+            if duration_ms > 0 and time_elapsed >= duration_ms:
+                continue
+            entries.append((skill_id, int(effect.timestamp), time_elapsed))
+
+        by_elapsed = {skill_id: time_elapsed for skill_id, _, time_elapsed in entries}
+        if not entries or any(timestamp <= 0 for _, timestamp, _ in entries):
+            return by_elapsed
+
+        newest_timestamp = max(timestamp for _, timestamp, _ in entries)
+        by_timestamp = {skill_id: newest_timestamp - timestamp for skill_id, timestamp, _ in entries}
+        if DEBUG_LOG:
+            self._log_order_disagreement(by_timestamp, by_elapsed)
+        return by_timestamp
+
+    def _log_order_disagreement(self, by_timestamp: dict[int, int], by_elapsed: dict[int, int]) -> None:
+        """Debug aid: report when timestamp and time_elapsed disagree on the newest enchantment."""
+        if not by_timestamp:
+            return
+        newest_ts = min(by_timestamp, key=lambda skill_id: by_timestamp[skill_id])
+        newest_el = min(by_elapsed, key=lambda skill_id: by_elapsed[skill_id])
+        pair = (newest_ts, newest_el)
+        if newest_ts == newest_el:
+            self._order_disagreement = None
+            return
+        if pair != self._order_disagreement:
+            self._order_disagreement = pair
+            self._debug(
+                f"newest Dervish enchantment by timestamp={newest_ts} but by time_elapsed={newest_el}; using timestamp"
+            )
 
     @staticmethod
     def _feeder_is_newest(ages: dict[int, int]) -> bool:
@@ -192,6 +233,7 @@ class DervPiousRenewalTeardown(BuildMgr):
         self._lock_until_ms = 0.0
         self._hold_since_ms = 0.0
         self._gate_open = False
+        self._order_disagreement = None
 
     def _run_local_skill_logic(self) -> BuildCoroutine:
         bar = [int(skill_id) for skill_id in self._get_current_skills()]
